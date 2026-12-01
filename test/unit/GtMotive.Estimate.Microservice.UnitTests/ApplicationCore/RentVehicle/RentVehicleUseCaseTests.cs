@@ -1,11 +1,9 @@
 ﻿using System;
 using System.Threading.Tasks;
-using FluentAssertions;
-using GtMotive.Estimate.Microservice.ApplicationCore.UseCases;
 using GtMotive.Estimate.Microservice.ApplicationCore.UseCases.RentVehicle;
-using GtMotive.Estimate.Microservice.Domain;
 using GtMotive.Estimate.Microservice.Domain.Entities;
 using GtMotive.Estimate.Microservice.Domain.Interfaces;
+using GtMotive.Estimate.Microservice.Domain.ValueObjects;
 using Moq;
 using Xunit;
 
@@ -16,6 +14,22 @@ namespace GtMotive.Estimate.Microservice.UnitTests.ApplicationCore.RentVehicle
     /// </summary>
     public class RentVehicleUseCaseTests
     {
+        private readonly Mock<IVehicleRepository> _vehicleRepository = new();
+        private readonly Mock<IRentalRepository> _rentalRepository = new();
+        private readonly Mock<IRentVehicleOutputPort> _outputPort = new();
+        private readonly Vehicle _vehicle = TestData.AVehicle();
+        private readonly CustomerId _customerId = TestData.ACustomerId();
+
+        /// <summary>
+        /// Initializes a new instance of the <see cref="RentVehicleUseCaseTests"/> class.
+        /// </summary>
+        public RentVehicleUseCaseTests()
+        {
+            _vehicleRepository
+                .Setup(r => r.GetById(_vehicle.Id))
+                .ReturnsAsync(_vehicle);
+        }
+
         /// <summary>
         /// Verifies that an available vehicle can be rented.
         /// </summary>
@@ -23,154 +37,86 @@ namespace GtMotive.Estimate.Microservice.UnitTests.ApplicationCore.RentVehicle
         [Fact]
         public async Task ExecuteRentsVehicleWhenVehicleIsAvailable()
         {
-            var vehicleId = Guid.NewGuid();
-            var customerId = Guid.NewGuid();
+            GivenActiveRentals();
 
-            var vehicle = new Vehicle
-            {
-                Id = vehicleId,
-                Brand = "Toyota",
-                Model = "Corolla",
-                Year = DateTime.UtcNow.Year - 2,
-            };
+            await CreateUseCase().Execute(Input(_vehicle.Id.Value));
 
-            var vehicleRepository = new Mock<IVehicleRepository>();
-            vehicleRepository
-                .Setup(r => r.GetById(vehicleId))
-                .ReturnsAsync(vehicle);
-
-            var rentalRepository = new Mock<IRentalRepository>();
-            rentalRepository
-                .Setup(r => r.GetAll())
-                .ReturnsAsync([]);
-
-            var outputPort = new Mock<IOutputPortStandard<RentVehicleOutput>>();
-
-            var useCase = new RentVehicleUseCase(
-                vehicleRepository.Object,
-                rentalRepository.Object,
-                outputPort.Object);
-
-            var input = new RentVehicleInput
-            {
-                VehicleId = vehicleId,
-                CustomerId = customerId,
-            };
-
-            await useCase.Execute(input);
-
-            rentalRepository.Verify(
+            _rentalRepository.Verify(
                 r => r.Add(It.Is<Rental>(rental =>
-                    rental.VehicleId == vehicleId &&
-                    rental.CustomerId == customerId &&
-                    rental.ReturnDate == null)),
+                    rental.IsFor(_vehicle.Id) &&
+                    rental.BelongsTo(_customerId) &&
+                    rental.IsActive)),
                 Times.Once);
 
-            outputPort.Verify(
-                p => p.StandardHandle(It.IsAny<RentVehicleOutput>()),
-                Times.Once);
+            _outputPort.Verify(p => p.StandardHandle(It.IsAny<RentVehicleOutput>()), Times.Once);
         }
 
         /// <summary>
-        /// Verifies that a vehicle with an active rental cannot be rented again.
+        /// Verifies that renting an already rented vehicle is reported through its own output port.
         /// </summary>
         /// <returns>A task representing the asynchronous test.</returns>
         [Fact]
-        public async Task ExecuteThrowsDomainExceptionWhenVehicleIsAlreadyRented()
+        public async Task ExecuteNotifiesVehicleAlreadyRented()
         {
-            var vehicleId = Guid.NewGuid();
-            var customerId = Guid.NewGuid();
+            GivenActiveRentals(TestData.AnActiveRental(_vehicle.Id, TestData.ACustomerId()));
 
-            var vehicleRepository = new Mock<IVehicleRepository>();
-            vehicleRepository
-                .Setup(r => r.GetById(vehicleId))
-                .ReturnsAsync(new Vehicle { Id = vehicleId });
+            await CreateUseCase().Execute(Input(_vehicle.Id.Value));
 
-            var rentalRepository = new Mock<IRentalRepository>();
-            rentalRepository
-                .Setup(r => r.GetAll())
-                .ReturnsAsync(
-                [
-                    new Rental
-                    {
-                        Id = Guid.NewGuid(),
-                        VehicleId = vehicleId,
-                        CustomerId = Guid.NewGuid(),
-                        RentalDate = DateTime.UtcNow,
-                    },
-                ]);
-
-            var outputPort = new Mock<IOutputPortStandard<RentVehicleOutput>>();
-
-            var useCase = new RentVehicleUseCase(
-                vehicleRepository.Object,
-                rentalRepository.Object,
-                outputPort.Object);
-
-            var input = new RentVehicleInput
-            {
-                VehicleId = vehicleId,
-                CustomerId = customerId,
-            };
-
-            Func<Task> act = () => useCase.Execute(input);
-
-            await act.Should().ThrowAsync<DomainException>();
-
-            rentalRepository.Verify(
-                r => r.Add(It.IsAny<Rental>()),
-                Times.Never);
+            _outputPort.Verify(p => p.VehicleAlreadyRentedHandle(It.IsAny<string>()), Times.Once);
+            _rentalRepository.Verify(r => r.Add(It.IsAny<Rental>()), Times.Never);
         }
 
         /// <summary>
-        /// Verifies that a customer with another active rental cannot rent a vehicle.
+        /// Verifies that a customer with an active rental is reported through its own output port.
         /// </summary>
         /// <returns>A task representing the asynchronous test.</returns>
         [Fact]
-        public async Task ExecuteThrowsDomainExceptionWhenCustomerHasActiveRental()
+        public async Task ExecuteNotifiesCustomerHasActiveRental()
         {
-            var vehicleId = Guid.NewGuid();
-            var customerId = Guid.NewGuid();
+            GivenActiveRentals(TestData.AnActiveRental(TestData.AVehicle().Id, _customerId));
 
-            var vehicleRepository = new Mock<IVehicleRepository>();
-            vehicleRepository
-                .Setup(r => r.GetById(vehicleId))
-                .ReturnsAsync(new Vehicle { Id = vehicleId });
+            await CreateUseCase().Execute(Input(_vehicle.Id.Value));
 
-            var rentalRepository = new Mock<IRentalRepository>();
-            rentalRepository
-                .Setup(r => r.GetAll())
-                .ReturnsAsync(
-                [
-                    new Rental
-                    {
-                        Id = Guid.NewGuid(),
-                        VehicleId = Guid.NewGuid(),
-                        CustomerId = customerId,
-                        RentalDate = DateTime.UtcNow,
-                    },
-                ]);
+            _outputPort.Verify(p => p.CustomerHasActiveRentalHandle(It.IsAny<string>()), Times.Once);
+            _rentalRepository.Verify(r => r.Add(It.IsAny<Rental>()), Times.Never);
+        }
 
-            var outputPort = new Mock<IOutputPortStandard<RentVehicleOutput>>();
+        /// <summary>
+        /// Verifies that an unknown vehicle is reported as not found.
+        /// </summary>
+        /// <returns>A task representing the asynchronous test.</returns>
+        [Fact]
+        public async Task ExecuteNotifiesNotFoundWhenVehicleDoesNotExist()
+        {
+            await CreateUseCase().Execute(Input(Guid.NewGuid()));
 
-            var useCase = new RentVehicleUseCase(
-                vehicleRepository.Object,
-                rentalRepository.Object,
-                outputPort.Object);
+            _outputPort.Verify(p => p.NotFoundHandle(It.IsAny<string>()), Times.Once);
+            _rentalRepository.Verify(r => r.Add(It.IsAny<Rental>()), Times.Never);
+        }
 
-            var input = new RentVehicleInput
+        private void GivenActiveRentals(params Rental[] rentals)
+        {
+            _rentalRepository
+                .Setup(r => r.GetActiveByVehicleOrCustomer(It.IsAny<VehicleId>(), It.IsAny<CustomerId>()))
+                .ReturnsAsync(rentals);
+        }
+
+        private RentVehicleInput Input(Guid vehicleId)
+        {
+            return new RentVehicleInput
             {
                 VehicleId = vehicleId,
-                CustomerId = customerId,
+                CustomerId = _customerId.Value,
             };
+        }
 
-            Func<Task> act = () => useCase.Execute(input);
-
-            await act.Should().ThrowAsync<DomainException>();
-
-            rentalRepository.Verify(
-                r => r.Add(It.IsAny<Rental>()),
-                Times.Never);
+        private RentVehicleUseCase CreateUseCase()
+        {
+            return new RentVehicleUseCase(
+                _vehicleRepository.Object,
+                _rentalRepository.Object,
+                _outputPort.Object,
+                TestData.Clock);
         }
     }
 }

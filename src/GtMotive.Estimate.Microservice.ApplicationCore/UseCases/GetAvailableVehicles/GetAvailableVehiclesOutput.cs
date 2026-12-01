@@ -1,5 +1,4 @@
 ﻿using System.Collections.Generic;
-using GtMotive.Estimate.Microservice.Domain.Entities;
 
 namespace GtMotive.Estimate.Microservice.ApplicationCore.UseCases.GetAvailableVehicles
 {
@@ -11,6 +10,6 @@ namespace GtMotive.Estimate.Microservice.ApplicationCore.UseCases.GetAvailableVe
         /// <summary>
         /// Gets or sets the available vehicles.
         /// </summary>
-        public IEnumerable<Vehicle> Vehicles { get; set; }
+        public IEnumerable<AvailableVehicleOutput> Vehicles { get; set; }
     }
 }

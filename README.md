@@ -43,6 +43,31 @@ La solución utiliza una arquitectura basada en separación de responsabilidades
 - `RentVehicleUseCase`
 - `ReturnVehicleUseCase`
 
+### Modelo de dominio
+
+El dominio es quien controla las reglas de negocio; las capas de aplicación, API e infraestructura solo orquestan o accionan.
+
+- **Value objects** (`Domain/ValueObjects`): `VehicleId`, `CustomerId`, `RentalId`, `VehicleBrand`, `VehicleModel`, `ManufactureYear`. Se crean con `Create(...)`, que valida y devuelve un `Result`; no pueden existir en estado inválido y se comparan por valor.
+- **Entidades ricas** (`Domain/Entities`): constructores privados y sin setters públicos.
+  - `Vehicle.Register(...)` aplica la regla de antigüedad máxima (5 años). `Vehicle.IsAvailable(...)` decide la disponibilidad.
+  - `Rental.Return(...)` cierra el alquiler y valida que no esté ya devuelto ni la fecha sea anterior al inicio.
+  - `Restore(...)` reconstruye entidades desde persistencia sin volver a aplicar reglas de alta.
+- **Factory** (`Domain/Factories/RentalFactory`): crea el alquiler, genera su identificador y aplica las reglas que implican a más de un agregado (vehículo ya alquilado, cliente con alquiler activo).
+- **Errores de negocio como valores** (`Domain/Common/Result`, `Domain/Errors`): el dominio devuelve `Result` con un `DomainError` en lugar de lanzar excepciones.
+
+### Puertos de salida
+
+Cada caso de uso tiene su propio puerto de salida con un método por resultado de negocio, implementado por su presenter en la capa API:
+
+| Caso de uso | Puerto | Resultados |
+|---|---|---|
+| `AddVehicleUseCase` | `IAddVehicleOutputPort` | `StandardHandle`, `InvalidInputHandle`, `VehicleNotEligibleHandle` |
+| `GetAvailableVehiclesUseCase` | `IOutputPortStandard<GetAvailableVehiclesOutput>` | `StandardHandle` |
+| `RentVehicleUseCase` | `IRentVehicleOutputPort` | `StandardHandle`, `NotFoundHandle`, `InvalidInputHandle`, `VehicleAlreadyRentedHandle`, `CustomerHasActiveRentalHandle` |
+| `ReturnVehicleUseCase` | `IReturnVehicleOutputPort` | `StandardHandle`, `InvalidInputHandle`, `VehicleNotRentedHandle` |
+
+La fecha actual se obtiene de `TimeProvider` (inyectado), lo que hace los casos de uso deterministas en los tests.
+
 ### Persistencia
 
 MongoDB utiliza las siguientes colecciones:
@@ -51,6 +76,8 @@ MongoDB utiliza las siguientes colecciones:
 - `Rentals`: información de los alquileres y devoluciones.
 
 Los identificadores de las entidades se almacenan como GUID.
+
+Infraestructura usa sus propios modelos de persistencia (`VehicleDocument`, `RentalDocument`) y un mapper (`PersistenceMapper`) para traducir de/a las entidades de dominio, de modo que el dominio no depende de MongoDB. La forma de los documentos no cambia, así que los datos existentes y el script de seed siguen siendo válidos.
 
 ## 4. Reglas de negocio
 
@@ -66,10 +93,21 @@ La API expone los siguientes endpoints:
 
 | Método | Endpoint | Descripción | Respuesta |
 |---|---|---|---|
-| POST | `/api/Vehicles` | Incorporar vehículo | 204 No Content |
-| GET | `/api/AvailableVehicles` | Consultar vehículos disponibles | 200 OK |
-| POST | `/api/Rentals` | Alquilar vehículo | 200 OK |
-| POST | `/api/Returns/{vehicleId}` | Devolver vehículo | 200 OK |
+| POST | `/api/Vehicles` | Incorporar vehículo | 201 Created · 400 · 422 |
+| GET | `/api/Vehicles/available` | Consultar vehículos disponibles | 200 OK |
+| POST | `/api/Rentals` | Alquilar vehículo | 201 Created · 400 · 404 · 409 |
+| POST | `/api/Rentals/return/{vehicleId}` | Devolver vehículo | 200 OK · 400 · 409 |
+
+Los endpoints se agrupan por dominio en dos controladores: `VehiclesController` (flota) y `RentalsController` (alquileres). Cada acción recibe por `[FromServices]` solo el caso de uso y el presenter que necesita.
+
+Los errores de negocio se devuelven como `ProblemDetails` (RFC 7807):
+
+| Situación | Código |
+|---|---|
+| Datos de entrada inválidos (marca vacía, identificador vacío…) | 400 Bad Request |
+| Vehículo no encontrado | 404 Not Found |
+| Vehículo ya alquilado / cliente con alquiler activo / vehículo sin alquiler activo al devolver | 409 Conflict |
+| Vehículo con más de cinco años | 422 Unprocessable Entity |
 
 ### 5.1. Incorporar vehículo
 
@@ -85,11 +123,17 @@ Request:
 }
 ```
 
-Response: `204 No Content`.
+Response: `201 Created`
+
+```json
+{
+  "vehicleId": "a1111111-1111-4111-8111-111111111111"
+}
+```
 
 ### 5.2. Consultar vehículos disponibles
 
-`GET /api/AvailableVehicles`
+`GET /api/Vehicles/available`
 
 Response:
 
@@ -119,7 +163,7 @@ Request:
 }
 ```
 
-Response:
+Response: `201 Created`
 
 ```json
 {
@@ -129,11 +173,11 @@ Response:
 
 ### 5.4. Devolver vehículo
 
-`POST /api/Returns/{vehicleId}`
+`POST /api/Rentals/return/{vehicleId}`
 
 Ejemplo:
 
-`POST /api/Returns/a1111111-1111-4111-8111-111111111111`
+`POST /api/Rentals/return/a1111111-1111-4111-8111-111111111111`
 
 Response:
 
@@ -217,18 +261,25 @@ La solución incluye tres proyectos de pruebas:
 | `GtMotive.Estimate.Microservice.FunctionalTests` | Pruebas funcionales |
 | `GtMotive.Estimate.Microservice.InfrastructureTests` | Pruebas de infraestructura |
 
+| Tipo | Qué prueba | Dependencias |
+|---|---|---|
+| Unitarias | Dominio (value objects, entidades, `RentalFactory`) y casos de uso con sus dependencias simuladas (Moq). | Ninguna |
+| Funcionales | Prueba de integración sin el host: ciclo completo alta → alquiler → alquiler duplicado rechazado → devolución, resolviendo casos de uso, presenters y repositorios desde el contenedor real (`CompositionRootTestFixture`) y persistiendo en MongoDB. | MongoDB (Docker) |
+| Infraestructura | Solo a nivel de host: recepción de `POST /api/Vehicles` y validación del modelo (400 Bad Request). | Ninguna |
+
+Las pruebas funcionales necesitan MongoDB. Levántalo con Docker antes de ejecutarlas (usan una base de datos propia, `rentingfleet-functionaltests`, para no mezclar datos con la aplicación):
+
+```powershell
+docker compose up -d mongodb
+```
+
+La conexión se configura en `test/functional/GtMotive.Estimate.Microservice.FunctionalTests/appsettings.json` y puede sobrescribirse con las variables de entorno `MongoDb__ConnectionString` y `MongoDb__MongoDbDatabaseName`.
+
 Ejecutar todas las pruebas desde la raíz:
 
 ```powershell
 dotnet test .\src\microservice.sln
 ```
-
-Última ejecución de validación:
-
-- Total: 9 pruebas.
-- Correctas: 9.
-- Fallidas: 0.
-- Omitidas: 0.
 
 ## 9. Configuración y ejecución
 

@@ -1,8 +1,5 @@
-﻿using System;
-using System.Threading.Tasks;
-using FluentAssertions;
+﻿using System.Threading.Tasks;
 using GtMotive.Estimate.Microservice.ApplicationCore.UseCases.AddVehicle;
-using GtMotive.Estimate.Microservice.Domain;
 using GtMotive.Estimate.Microservice.Domain.Entities;
 using GtMotive.Estimate.Microservice.Domain.Interfaces;
 using Moq;
@@ -15,6 +12,9 @@ namespace GtMotive.Estimate.Microservice.UnitTests.ApplicationCore.AddVehicle
     /// </summary>
     public class AddVehicleUseCaseTests
     {
+        private readonly Mock<IVehicleRepository> _repository = new();
+        private readonly Mock<IAddVehicleOutputPort> _outputPort = new();
+
         /// <summary>
         /// Verifies that an eligible vehicle is added to the fleet.
         /// </summary>
@@ -22,50 +22,60 @@ namespace GtMotive.Estimate.Microservice.UnitTests.ApplicationCore.AddVehicle
         [Fact]
         public async Task ExecuteAddsVehicleWhenVehicleIsEligible()
         {
-            var repository = new Mock<IVehicleRepository>();
-            var useCase = new AddVehicleUseCase(repository.Object);
+            await CreateUseCase().Execute(Input(TestData.Today.Year - 3));
 
-            var input = new AddVehicleInput
-            {
-                Brand = "Toyota",
-                Model = "Corolla",
-                Year = DateTime.UtcNow.Year - 3,
-            };
-
-            await useCase.Execute(input);
-
-            repository.Verify(
+            _repository.Verify(
                 r => r.Add(It.Is<Vehicle>(v =>
-                    v.Brand == input.Brand &&
-                    v.Model == input.Model &&
-                    v.Year == input.Year)),
+                    v.Brand.Value == "Toyota" &&
+                    v.Model.Value == "Corolla" &&
+                    v.Year.Value == TestData.Today.Year - 3)),
                 Times.Once);
+
+            _outputPort.Verify(p => p.StandardHandle(It.IsAny<AddVehicleOutput>()), Times.Once);
         }
 
         /// <summary>
-        /// Verifies that adding a vehicle older than five years throws a DomainException.
+        /// Verifies that a vehicle older than five years is reported through its own output port.
         /// </summary>
         /// <returns>A task representing the asynchronous test.</returns>
         [Fact]
-        public async Task ExecuteThrowsDomainExceptionWhenVehicleIsTooOld()
+        public async Task ExecuteNotifiesNotEligibleWhenVehicleIsTooOld()
         {
-            var repository = new Mock<IVehicleRepository>();
-            var useCase = new AddVehicleUseCase(repository.Object);
+            await CreateUseCase().Execute(Input(TestData.Today.Year - 6));
 
-            var input = new AddVehicleInput
+            _outputPort.Verify(p => p.VehicleNotEligibleHandle(It.IsAny<string>()), Times.Once);
+            _repository.Verify(r => r.Add(It.IsAny<Vehicle>()), Times.Never);
+        }
+
+        /// <summary>
+        /// Verifies that invalid data is reported through the invalid input port.
+        /// </summary>
+        /// <returns>A task representing the asynchronous test.</returns>
+        [Fact]
+        public async Task ExecuteNotifiesInvalidInputWhenBrandIsEmpty()
+        {
+            var input = Input(TestData.Today.Year);
+            input.Brand = " ";
+
+            await CreateUseCase().Execute(input);
+
+            _outputPort.Verify(p => p.InvalidInputHandle(It.IsAny<string>()), Times.Once);
+            _repository.Verify(r => r.Add(It.IsAny<Vehicle>()), Times.Never);
+        }
+
+        private static AddVehicleInput Input(int year)
+        {
+            return new AddVehicleInput
             {
                 Brand = "Toyota",
                 Model = "Corolla",
-                Year = DateTime.UtcNow.Year - 6,
+                Year = year,
             };
+        }
 
-            Func<Task> act = () => useCase.Execute(input);
-
-            await act.Should().ThrowAsync<DomainException>();
-
-            repository.Verify(
-                r => r.Add(It.IsAny<Vehicle>()),
-                Times.Never);
+        private AddVehicleUseCase CreateUseCase()
+        {
+            return new AddVehicleUseCase(_repository.Object, _outputPort.Object, TestData.Clock);
         }
     }
 }

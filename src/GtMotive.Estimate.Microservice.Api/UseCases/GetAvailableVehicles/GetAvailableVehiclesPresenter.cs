@@ -7,7 +7,7 @@ namespace GtMotive.Estimate.Microservice.Api.UseCases.GetAvailableVehicles
     /// <summary>
     /// Presenter for retrieving available vehicles.
     /// </summary>
-    public class GetAvailableVehiclesPresenter() : IWebApiPresenter,
+    public class GetAvailableVehiclesPresenter : IWebApiPresenter,
         IOutputPortStandard<GetAvailableVehiclesOutput>
     {
         public IActionResult ActionResult { get; private set; }

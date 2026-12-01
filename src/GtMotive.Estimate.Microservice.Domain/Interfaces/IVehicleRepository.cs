@@ -1,7 +1,7 @@
-﻿using System;
-using System.Collections.Generic;
+﻿using System.Collections.Generic;
 using System.Threading.Tasks;
 using GtMotive.Estimate.Microservice.Domain.Entities;
+using GtMotive.Estimate.Microservice.Domain.ValueObjects;
 
 namespace GtMotive.Estimate.Microservice.Domain.Interfaces
 {
@@ -28,6 +28,6 @@ namespace GtMotive.Estimate.Microservice.Domain.Interfaces
         /// </summary>
         /// <param name="id">Vehicle identifier.</param>
         /// <returns>The vehicle if found; otherwise, null.</returns>
-        Task<Vehicle> GetById(Guid id);
+        Task<Vehicle> GetById(VehicleId id);
     }
 }

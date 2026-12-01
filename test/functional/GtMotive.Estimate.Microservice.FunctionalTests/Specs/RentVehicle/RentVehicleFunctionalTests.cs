@@ -1,119 +1,107 @@
 ﻿using System;
-using System.Collections.Generic;
-using System.Linq;
 using System.Threading.Tasks;
+using FluentAssertions;
+using GtMotive.Estimate.Microservice.Api.UseCases;
+using GtMotive.Estimate.Microservice.Api.UseCases.AddVehicle;
+using GtMotive.Estimate.Microservice.Api.UseCases.RentVehicle;
+using GtMotive.Estimate.Microservice.Api.UseCases.ReturnVehicle;
 using GtMotive.Estimate.Microservice.ApplicationCore.UseCases;
+using GtMotive.Estimate.Microservice.ApplicationCore.UseCases.AddVehicle;
 using GtMotive.Estimate.Microservice.ApplicationCore.UseCases.RentVehicle;
-using GtMotive.Estimate.Microservice.Domain.Entities;
+using GtMotive.Estimate.Microservice.ApplicationCore.UseCases.ReturnVehicle;
 using GtMotive.Estimate.Microservice.Domain.Interfaces;
+using GtMotive.Estimate.Microservice.Domain.ValueObjects;
+using GtMotive.Estimate.Microservice.FunctionalTests.Infrastructure;
+using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Mvc;
+using Microsoft.Extensions.DependencyInjection;
 using Xunit;
 
 namespace GtMotive.Estimate.Microservice.FunctionalTests.Specs.RentVehicle
 {
     /// <summary>
-    /// Functional tests for renting vehicles.
+    /// Integration tests (without the host) for the rental lifecycle.
+    /// Use cases, presenters and repositories are resolved from the real composition root
+    /// and data is stored in MongoDB (start it with "docker compose up -d mongodb").
     /// </summary>
-    public class RentVehicleFunctionalTests
+    [Collection(TestCollections.Functional)]
+    public sealed class RentVehicleFunctionalTests(CompositionRootTestFixture fixture)
+        : FunctionalTestBase(fixture)
     {
         /// <summary>
-        /// Verifies that a vehicle can be rented successfully.
+        /// Adds a vehicle, rents it, checks a second rental is rejected and returns it,
+        /// verifying the state persisted in MongoDB at each step.
         /// </summary>
         /// <returns>A task representing the asynchronous test.</returns>
         [Fact]
-        public async Task ExecuteShouldCreateRentalWhenVehicleIsAvailable()
+        public async Task RentAndReturnVehicleShouldPersistTheRentalLifecycle()
         {
-            var vehicleId = Guid.NewGuid();
             var customerId = Guid.NewGuid();
 
-            var vehicleRepository = new InMemoryVehicleRepository();
-            var rentalRepository = new InMemoryRentalRepository();
-            var outputPort = new TestOutputPort();
-
-            vehicleRepository.Vehicles.Add(new Vehicle
+            var added = await Execute<AddVehicleInput, AddVehiclePresenter>(new AddVehicleInput
             {
-                Id = vehicleId,
-                Brand = "Toyota",
-                Model = "Corolla",
-                Year = DateTime.UtcNow.Year - 2,
+                Brand = "Seat",
+                Model = "Ibiza",
+                Year = DateTime.UtcNow.Year - 1,
             });
 
-            var useCase = new RentVehicleUseCase(
-                vehicleRepository,
-                rentalRepository,
-                outputPort);
+            added.StatusCode.Should().Be(StatusCodes.Status201Created);
+            var vehicleId = added.Value.Should().BeOfType<AddVehicleOutput>().Subject.VehicleId;
 
-            await useCase.Execute(new RentVehicleInput
+            var rented = await Execute<RentVehicleInput, RentVehiclePresenter>(new RentVehicleInput
             {
                 VehicleId = vehicleId,
                 CustomerId = customerId,
             });
 
-            var rental = Assert.Single(rentalRepository.Rentals);
+            rented.StatusCode.Should().Be(StatusCodes.Status201Created);
 
-            Assert.Equal(vehicleId, rental.VehicleId);
-            Assert.Equal(customerId, rental.CustomerId);
-            Assert.NotEqual(Guid.Empty, outputPort.Output.RentalId);
-            Assert.Equal(rental.Id, outputPort.Output.RentalId);
+            await Fixture.UsingRepository<IRentalRepository>(async repository =>
+            {
+                var rental = await repository.GetActiveByVehicleId(VehicleId.Create(vehicleId).Value);
+                rental.Should().NotBeNull();
+                rental.CustomerId.Value.Should().Be(customerId);
+            });
+
+            var rentedAgain = await Execute<RentVehicleInput, RentVehiclePresenter>(new RentVehicleInput
+            {
+                VehicleId = vehicleId,
+                CustomerId = Guid.NewGuid(),
+            });
+
+            rentedAgain.StatusCode.Should().Be(StatusCodes.Status409Conflict);
+
+            var returned = await Execute<ReturnVehicleInput, ReturnVehiclePresenter>(new ReturnVehicleInput
+            {
+                VehicleId = vehicleId,
+            });
+
+            returned.StatusCode.Should().Be(StatusCodes.Status200OK);
+
+            await Fixture.UsingRepository<IRentalRepository>(async repository =>
+            {
+                var rental = await repository.GetActiveByVehicleId(VehicleId.Create(vehicleId).Value);
+                rental.Should().BeNull();
+            });
         }
 
-        private sealed class InMemoryVehicleRepository : IVehicleRepository
+        /// <summary>
+        /// Runs a use case in its own scope and returns the HTTP result produced by its presenter.
+        /// </summary>
+        private async Task<ObjectResult> Execute<TInput, TPresenter>(TInput input)
+            where TInput : IUseCaseInput
+            where TPresenter : IWebApiPresenter
         {
-            public List<Vehicle> Vehicles { get; } =
-                Enumerable.Empty<Vehicle>().ToList();
+            ObjectResult result = null;
 
-            public Task Add(Vehicle vehicle)
+            await Fixture.UsingScope(async services =>
             {
-                Vehicles.Add(vehicle);
-                return Task.CompletedTask;
-            }
+                await services.GetRequiredService<IUseCase<TInput>>().Execute(input);
+                result = services.GetRequiredService<TPresenter>().ActionResult
+                    .Should().BeAssignableTo<ObjectResult>().Subject;
+            });
 
-            public Task<IEnumerable<Vehicle>> GetAll()
-            {
-                return Task.FromResult<IEnumerable<Vehicle>>(Vehicles);
-            }
-
-            public Task<Vehicle> GetById(Guid id)
-            {
-                return Task.FromResult(Vehicles.First(v => v.Id == id));
-            }
-        }
-
-        private sealed class InMemoryRentalRepository : IRentalRepository
-        {
-            public List<Rental> Rentals { get; } =
-                Enumerable.Empty<Rental>().ToList();
-
-            public Task<IEnumerable<Rental>> GetAll()
-            {
-                return Task.FromResult<IEnumerable<Rental>>(Rentals);
-            }
-
-            public Task Add(Rental rental)
-            {
-                Rentals.Add(rental);
-                return Task.CompletedTask;
-            }
-
-            public Task<Rental> GetActiveByVehicleId(Guid vehicleId)
-            {
-                return Task.FromResult(
-                    Rentals.First(r => r.VehicleId == vehicleId && r.IsActive));
-            }
-
-            public Task Update(Rental rental)
-            {
-                return Task.CompletedTask;
-            }
-        }
-
-        private sealed class TestOutputPort : IOutputPortStandard<RentVehicleOutput>
-        {
-            public RentVehicleOutput Output { get; private set; }
-
-            public void StandardHandle(RentVehicleOutput response)
-            {
-                Output = response;
-            }
+            return result;
         }
     }
 }

@@ -1,10 +1,7 @@
-﻿using System;
-using System.Collections.Generic;
-using System.Threading.Tasks;
+﻿using System.Threading.Tasks;
 using FluentAssertions;
 using GtMotive.Estimate.Microservice.ApplicationCore.UseCases;
 using GtMotive.Estimate.Microservice.ApplicationCore.UseCases.GetAvailableVehicles;
-using GtMotive.Estimate.Microservice.Domain.Entities;
 using GtMotive.Estimate.Microservice.Domain.Interfaces;
 using Moq;
 using Xunit;
@@ -17,55 +14,34 @@ namespace GtMotive.Estimate.Microservice.UnitTests.ApplicationCore.GetAvailableV
     public class GetAvailableVehiclesUseCaseTests
     {
         /// <summary>
-        /// Verifies that rented vehicles are excluded from available vehicles.
+        /// Verifies that only vehicles without an active rental are returned.
         /// </summary>
         /// <returns>A task representing the asynchronous test.</returns>
         [Fact]
-        public async Task ExecuteExcludesVehiclesWithActiveRentals()
+        public async Task ExecuteReturnsOnlyVehiclesWithoutActiveRental()
         {
-            var availableVehicle = new Vehicle
-            {
-                Id = Guid.NewGuid(),
-                Brand = "Toyota",
-                Model = "Corolla",
-                Year = DateTime.UtcNow.Year - 2,
-            };
-
-            var rentedVehicle = new Vehicle
-            {
-                Id = Guid.NewGuid(),
-                Brand = "Ford",
-                Model = "Focus",
-                Year = DateTime.UtcNow.Year - 3,
-            };
-
-            var vehicles = new List<Vehicle>
-            {
-                availableVehicle,
-                rentedVehicle,
-            };
-
-            var rentals = new List<Rental>
-            {
-                new()
-                {
-                    Id = Guid.NewGuid(),
-                    VehicleId = rentedVehicle.Id,
-                    CustomerId = Guid.NewGuid(),
-                    RentalDate = DateTime.UtcNow,
-                },
-            };
+            var availableVehicle = TestData.AVehicle();
+            var rentedVehicle = TestData.AVehicle(ageInYears: 3);
 
             var vehicleRepository = new Mock<IVehicleRepository>();
-            vehicleRepository.Setup(r => r.GetAll()).ReturnsAsync(vehicles);
+            vehicleRepository
+                .Setup(r => r.GetAll())
+                .ReturnsAsync(
+                [
+                    availableVehicle,
+                    rentedVehicle,
+                ]);
 
             var rentalRepository = new Mock<IRentalRepository>();
-            rentalRepository.Setup(r => r.GetAll()).ReturnsAsync(rentals);
+            rentalRepository
+                .Setup(r => r.GetActive())
+                .ReturnsAsync(
+                [
+                    TestData.AnActiveRental(rentedVehicle.Id, TestData.ACustomerId()),
+                ]);
 
-            var actualOutput = new GetAvailableVehiclesOutput();
-
+            GetAvailableVehiclesOutput actualOutput = null;
             var outputPort = new Mock<IOutputPortStandard<GetAvailableVehiclesOutput>>();
-
             outputPort
                 .Setup(p => p.StandardHandle(It.IsAny<GetAvailableVehiclesOutput>()))
                 .Callback<GetAvailableVehiclesOutput>(output => actualOutput = output);
@@ -79,7 +55,7 @@ namespace GtMotive.Estimate.Microservice.UnitTests.ApplicationCore.GetAvailableV
 
             actualOutput.Vehicles.Should()
                 .ContainSingle()
-                .Which.Id.Should().Be(availableVehicle.Id);
+                .Which.Id.Should().Be(availableVehicle.Id.Value);
         }
     }
 }

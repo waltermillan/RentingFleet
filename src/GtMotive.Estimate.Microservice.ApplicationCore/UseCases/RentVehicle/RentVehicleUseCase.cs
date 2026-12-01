@@ -1,19 +1,23 @@
 ﻿using System;
 using System.Threading.Tasks;
-using GtMotive.Estimate.Microservice.Domain;
-using GtMotive.Estimate.Microservice.Domain.Entities;
+using GtMotive.Estimate.Microservice.Domain.Common;
+using GtMotive.Estimate.Microservice.Domain.Errors;
+using GtMotive.Estimate.Microservice.Domain.Factories;
 using GtMotive.Estimate.Microservice.Domain.Interfaces;
-using GtMotive.Estimate.Microservice.Domain.Services;
+using GtMotive.Estimate.Microservice.Domain.ValueObjects;
 
 namespace GtMotive.Estimate.Microservice.ApplicationCore.UseCases.RentVehicle
 {
     /// <summary>
     /// Use case for renting a vehicle.
+    /// It loads the data, asks the domain (<see cref="RentalFactory"/>) to create the rental
+    /// and reports each outcome through its own output port method.
     /// </summary>
     public class RentVehicleUseCase(
         IVehicleRepository vehicleRepository,
         IRentalRepository rentalRepository,
-        IOutputPortStandard<RentVehicleOutput> outputPort)
+        IRentVehicleOutputPort outputPort,
+        TimeProvider timeProvider)
         : IUseCase<RentVehicleInput>
     {
         /// <inheritdoc />
@@ -21,34 +25,65 @@ namespace GtMotive.Estimate.Microservice.ApplicationCore.UseCases.RentVehicle
         {
             ArgumentNullException.ThrowIfNull(input);
 
-            await vehicleRepository.GetById(input.VehicleId);
-
-            var rentals = await rentalRepository.GetAll();
-
-            if (RentalPolicy.HasActiveRentalForVehicle(rentals, input.VehicleId))
+            var vehicleId = VehicleId.Create(input.VehicleId);
+            if (vehicleId.IsFailure)
             {
-                throw new DomainException("The vehicle is already rented.");
+                outputPort.InvalidInputHandle(vehicleId.Error.Message);
+                return;
             }
 
-            if (RentalPolicy.HasActiveRentalForCustomer(rentals, input.CustomerId))
+            var customerId = CustomerId.Create(input.CustomerId);
+            if (customerId.IsFailure)
             {
-                throw new DomainException("The customer already has an active rental.");
+                outputPort.InvalidInputHandle(customerId.Error.Message);
+                return;
             }
 
-            var rental = new Rental
+            var vehicle = await vehicleRepository.GetById(vehicleId.Value);
+            if (vehicle is null)
             {
-                Id = Guid.NewGuid(),
-                VehicleId = input.VehicleId,
-                CustomerId = input.CustomerId,
-                RentalDate = DateTime.UtcNow,
-            };
+                outputPort.NotFoundHandle("The vehicle was not found.");
+                return;
+            }
 
-            await rentalRepository.Add(rental);
+            var activeRentals = await rentalRepository.GetActiveByVehicleOrCustomer(
+                vehicleId.Value,
+                customerId.Value);
+
+            var rental = RentalFactory.Create(
+                vehicle,
+                customerId.Value,
+                activeRentals,
+                timeProvider.GetUtcNow().UtcDateTime);
+
+            if (rental.IsFailure)
+            {
+                NotifyRejection(rental.Error);
+                return;
+            }
+
+            await rentalRepository.Add(rental.Value);
 
             outputPort.StandardHandle(new RentVehicleOutput
             {
-                RentalId = rental.Id,
+                RentalId = rental.Value.Id.Value,
             });
+        }
+
+        private void NotifyRejection(DomainError error)
+        {
+            if (error == RentalErrors.VehicleAlreadyRented)
+            {
+                outputPort.VehicleAlreadyRentedHandle(error.Message);
+            }
+            else if (error == RentalErrors.CustomerHasActiveRental)
+            {
+                outputPort.CustomerHasActiveRentalHandle(error.Message);
+            }
+            else
+            {
+                outputPort.InvalidInputHandle(error.Message);
+            }
         }
     }
 }
